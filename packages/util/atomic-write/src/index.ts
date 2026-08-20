@@ -1,6 +1,7 @@
 /**
  * Zero-dependency atomic file replacement and writer coordination.
- * `writeFileAtomic` writes a random-suffix sibling with exclusive create and
+ * `writeFileAtomic` (and `writeFileAtomicSync`, for callers already on a
+ * synchronous path) writes a random-suffix sibling with exclusive create and
  * the caller's permission bits, then renames it over the target, so readers
  * observe either the old or the new complete content and a replaced file ends
  * up with exactly the stated mode. `withFileLock` serializes cross-process
@@ -11,6 +12,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
@@ -59,6 +61,32 @@ export async function writeFileAtomic(filename: string, content: string, options
     await rename(temp, filename)
   } catch (error) {
     await rm(temp, { force: true })
+    throw error
+  }
+}
+
+/**
+ * Synchronous {@link writeFileAtomic}, with the same replacement guarantees:
+ * exclusive-create temp sibling, caller's permission bits on the fresh inode,
+ * rename commit, temp removed on failure. It exists for callers that cannot
+ * await — process boot writes its config before the event loop carries any
+ * work, and making that path async would spread through every caller of the
+ * boot sequence for no behavioural gain.
+ * @param filename - final path receiving the content.
+ * @param content - complete next file content.
+ * @param options - permission bits for the replacement inode.
+ */
+export function writeFileAtomicSync(filename: string, content: string, options: WriteFileAtomicOptions): void {
+  mkdirSync(dirname(filename), {
+    recursive: true,
+    ...options.dirMode === undefined ? {} : { mode: options.dirMode },
+  })
+  const temp = `${filename}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(temp, content, { mode: options.mode, flag: 'wx' })
+    renameSync(temp, filename)
+  } catch (error) {
+    rmSync(temp, { force: true })
     throw error
   }
 }

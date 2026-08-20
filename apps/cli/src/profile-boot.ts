@@ -11,7 +11,7 @@
  * @module @deepseek-ai/dsh/profile-boot
  */
 
-import { writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { FiberState, type Context } from '@deepseek-ai/cordis'
@@ -29,6 +29,7 @@ import {
   watchUserPatches,
   type Profile,
 } from '@deepseek-ai/dsh-app-boot'
+import { writeFileAtomicSync } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 
 /** Shipped agent-preset root: beside this app's own config, in both source and built layouts. */
@@ -83,12 +84,49 @@ export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: b
 }
 
 /**
+ * Permission bits for the profile root config. Not secret — it holds an empty
+ * entry list — so this states the mode the previous default `writeFileSync`
+ * produced under a typical umask rather than narrowing the file.
+ */
+const PROFILE_ROOT_MODE = 0o644
+
+/**
+ * Bring the profile root config to `content`, writing only when it differs.
+ *
+ * Two properties have to hold together. The file must be restored when a
+ * plugin self-disposal has persisted composed rows into it, or the next boot
+ * duplicates every bundle insert. And a boot must never expose a partial file:
+ * the previous unconditional `writeFileSync` truncated in place, so a second
+ * process loading the same profile could read the empty middle and fail to
+ * validate a config that is intact moments later (discussion #441).
+ *
+ * Comparing first keeps both: an ordinary boot writes nothing at all, and a
+ * file that has been written over still differs and is still replaced —
+ * atomically, so a concurrent reader sees one complete version or the other.
+ * Skipping the write merely because the file exists would drop the first
+ * property.
+ * @param path - the profile's root config file.
+ * @param content - the canonical root config.
+ */
+export function writeRootConfigIfChanged(path: string, content: string): void {
+  let current
+  try {
+    current = readFileSync(path, 'utf8')
+  } catch {
+    // Absent or unreadable: nothing to compare, so fall through and write.
+  }
+  if (current === content) return
+  writeFileAtomicSync(path, content, { mode: PROFILE_ROOT_MODE })
+}
+
+/**
  * Load a resolved profile for `name`: heal the shared module fallback, then
- * (re)write the empty root config. The root is always rewritten: the whole
- * composition is patch layers, and the vendored Loader's tree write-back (a
- * plugin self-disposing persists the current tree) can bake composed rows
- * into this file — which would duplicate every bundle insert on the next
- * boot. The file exists on disk only because the Loader needs a real include
+ * restore the empty root config. The root is restored rather than trusted:
+ * the whole composition is patch layers, and the vendored Loader's tree
+ * write-back (a plugin self-disposing persists the current tree) can bake
+ * composed rows into this file — which would duplicate every bundle insert on
+ * the next boot. The write happens only when the content actually differs; see
+ * {@link writeRootConfigIfChanged}. The file exists on disk only because the Loader needs a real include
  * root to anchor `baseUrl` at the profile directory (the config dump anchors
  * on the same file, so both compose over the identical base).
  * @param name - the profile name.
@@ -98,7 +136,7 @@ export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: b
 export function prepareProfile(name: string, userLayer = true): Profile {
   healProfilesModuleFallback(INSTALL_ANCHOR)
   const profile = loadProfile(NAME, name, INSTALL_ANCHOR, undefined, { userLayer })
-  writeFileSync(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
+  writeRootConfigIfChanged(join(profile.dir, PROFILE_ROOT_FILENAME), PROFILE_ROOT_CONFIG)
   return profile
 }
 

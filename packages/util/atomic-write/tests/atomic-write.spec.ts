@@ -2,7 +2,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { withFileLock, writeFileAtomic } from '../src/index.ts'
+import { withFileLock, writeFileAtomic, writeFileAtomicSync } from '../src/index.ts'
 
 const state = vi.hoisted(() => ({ failLockCreateWithEPERM: false }))
 
@@ -63,6 +63,52 @@ describe('writeFileAtomic', () => {
     const target = join(dir, 'occupied')
     await mkdir(target)
     await expect(writeFileAtomic(target, 'content', { mode: 0o600 })).rejects.toThrow()
+    expect((await readdir(dir)).filter(entry => entry.includes('.tmp'))).toEqual([])
+  })
+})
+
+describe('writeFileAtomicSync', () => {
+  it('creates the file and its parents with exactly the stated mode', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'nested', 'deep', 'doc.yaml')
+    writeFileAtomicSync(target, 'a: 1\n', { mode: 0o600 })
+    expect(await readFile(target, 'utf8')).toBe('a: 1\n')
+    if (process.platform !== 'win32') expect((await stat(target)).mode & 0o777).toBe(0o600)
+  })
+
+  it('replaces existing content and narrows a wider-permission file to the stated mode', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'doc.yaml')
+    await writeFile(target, 'old', { mode: 0o644 })
+    writeFileAtomicSync(target, 'new', { mode: 0o600 })
+    expect(await readFile(target, 'utf8')).toBe('new')
+    if (process.platform !== 'win32') expect((await stat(target)).mode & 0o777).toBe(0o600)
+  })
+
+  it('replaces a symlinked target itself without writing through to the referent', async () => {
+    const dir = await scratch()
+    const victim = join(dir, 'victim')
+    await writeFile(victim, 'victim-content')
+    const target = join(dir, 'doc.yaml')
+    await symlink(victim, target)
+    writeFileAtomicSync(target, 'replaced', { mode: 0o600 })
+    expect((await lstat(target)).isSymbolicLink()).toBe(false)
+    expect(await readFile(target, 'utf8')).toBe('replaced')
+    expect(await readFile(victim, 'utf8')).toBe('victim-content')
+  })
+
+  it('applies dirMode to parents it creates', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'private', 'doc.yaml')
+    writeFileAtomicSync(target, 'a: 1\n', { mode: 0o600, dirMode: 0o700 })
+    if (process.platform !== 'win32') expect((await stat(join(dir, 'private'))).mode & 0o777).toBe(0o700)
+  })
+
+  it('leaves no temp sibling and rethrows when the rename fails', async () => {
+    const dir = await scratch()
+    const target = join(dir, 'occupied')
+    await mkdir(target)
+    expect(() => { writeFileAtomicSync(target, 'content', { mode: 0o600 }) }).toThrow()
     expect((await readdir(dir)).filter(entry => entry.includes('.tmp'))).toEqual([])
   })
 })
